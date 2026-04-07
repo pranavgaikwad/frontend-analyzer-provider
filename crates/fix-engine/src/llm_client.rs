@@ -44,6 +44,7 @@ pub async fn request_llm_fix(
     endpoint: &str,
     request: &LlmFixRequest,
     ctx: &dyn FixContext,
+    timeout_secs: u64,
 ) -> Result<Vec<PlannedFix>> {
     // Read the source file for full context
     let source = std::fs::read_to_string(&request.file_path)?;
@@ -74,7 +75,9 @@ pub async fn request_llm_fix(
         temperature: 0.0,
     };
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()?;
     let response = client
         .post(endpoint)
         .json(&chat_request)

@@ -15,9 +15,6 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-/// Per-file timeout for goose subprocess (seconds).
-const GOOSE_TIMEOUT_SECS: u64 = 120;
-
 /// Delay between consecutive goose calls to avoid rate limiting (seconds).
 const _GOOSE_DELAY_SECS: u64 = 2;
 
@@ -38,7 +35,7 @@ pub struct GooseFixResult {
 /// Return type from goose: (success, text_response, raw_json_output)
 /// The raw_json_output contains the full goose session including all
 /// tool calls, which is invaluable for debugging empty responses.
-fn run_goose_with_timeout(prompt: &str, max_turns: &str) -> Result<(bool, String, String)> {
+fn run_goose_with_timeout(prompt: &str, max_turns: &str, timeout_secs: u64) -> Result<(bool, String, String)> {
     let mut cmd = Command::new("goose");
     cmd.args([
         "run",
@@ -67,7 +64,7 @@ fn run_goose_with_timeout(prompt: &str, max_turns: &str) -> Result<(bool, String
         .spawn()
         .context("Failed to execute goose. Is it installed and in PATH?")?;
 
-    let timeout = Duration::from_secs(GOOSE_TIMEOUT_SECS);
+    let timeout = Duration::from_secs(timeout_secs);
     let start = std::time::Instant::now();
 
     loop {
@@ -123,7 +120,7 @@ fn run_goose_with_timeout(prompt: &str, max_turns: &str) -> Result<(bool, String
                         let _ = child.kill();
                     }
                     let _ = child.wait();
-                    anyhow::bail!("goose timed out after {}s", GOOSE_TIMEOUT_SECS);
+                    anyhow::bail!("goose timed out after {}s", timeout_secs);
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -256,6 +253,7 @@ pub fn run_all_goose_fixes(
     ctx: &dyn FixContext,
     verbose: bool,
     log_dir: Option<&std::path::Path>,
+    timeout_secs: u64,
 ) -> Vec<GooseFixResult> {
     // Create log directory if specified
     if let Some(dir) = log_dir {
@@ -332,6 +330,7 @@ pub fn run_all_goose_fixes(
                     ctx,
                     verbose,
                     log_dir,
+                    timeout_secs,
                 );
 
                 let idx = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -381,6 +380,7 @@ fn process_single_file(
     ctx: &dyn FixContext,
     verbose: bool,
     log_dir: Option<&std::path::Path>,
+    timeout_secs: u64,
 ) -> GooseFixResult {
     let file_name = file_path
         .file_name()
@@ -431,7 +431,7 @@ fn process_single_file(
         let prompt = build_merged_prompt(&file_requests[0], ctx);
         all_prompts.push(prompt.clone());
         let max_turns_str = "5".to_string();
-        let mut goose_result = run_goose_with_timeout(&prompt, &max_turns_str);
+        let mut goose_result = run_goose_with_timeout(&prompt, &max_turns_str, timeout_secs);
         let mut was_retried = false;
         // Retry once on empty response
         if let Ok((_, ref output, _)) = goose_result {
@@ -439,7 +439,7 @@ fn process_single_file(
                 was_retried = true;
                 eprintln!("         {}: empty response — retrying once...", file_name,);
                 std::thread::sleep(Duration::from_secs(2));
-                goose_result = run_goose_with_timeout(&prompt, &max_turns_str);
+                goose_result = run_goose_with_timeout(&prompt, &max_turns_str, timeout_secs);
             }
         }
         match goose_result {
@@ -532,7 +532,7 @@ fn process_single_file(
             let max_turns = (22 + chunk.len()).min(40);
             let max_turns_str = max_turns.to_string();
             let chunk_start = std::time::Instant::now();
-            let mut chunk_result = run_goose_with_timeout(&prompt, &max_turns_str);
+            let mut chunk_result = run_goose_with_timeout(&prompt, &max_turns_str, timeout_secs);
             let mut was_retried = false;
 
             // Retry once on empty response. Goose sometimes returns an
@@ -559,7 +559,7 @@ fn process_single_file(
                          just because some are — check EVERY one.",
                         prompt,
                     );
-                    chunk_result = run_goose_with_timeout(&retry_prompt, &max_turns_str);
+                    chunk_result = run_goose_with_timeout(&retry_prompt, &max_turns_str, timeout_secs);
                 }
             }
 
@@ -698,7 +698,7 @@ fn process_single_file(
                         );
                         std::thread::sleep(backoff);
                         let _retry_start = std::time::Instant::now();
-                        let retry_result = run_goose_with_timeout(&prompt, &max_turns_str);
+                        let retry_result = run_goose_with_timeout(&prompt, &max_turns_str, timeout_secs);
                         match retry_result {
                             Ok((success, output, _retry_stderr)) => {
                                 for req in chunk.iter() {

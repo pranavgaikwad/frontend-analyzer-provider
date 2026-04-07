@@ -55,6 +55,10 @@ pub struct FixOpts {
     #[arg(long)]
     pub log_dir: Option<PathBuf>,
 
+    /// Per-request timeout for LLM interactions in seconds (default: 120).
+    #[arg(long, default_value_t = 120)]
+    pub llm_timeout: u64,
+
     /// Show detailed output.
     #[arg(short, long)]
     pub verbose: bool,
@@ -249,6 +253,7 @@ pub async fn run(opts: FixOpts) -> Result<()> {
                         fix_context,
                         opts.verbose,
                         opts.log_dir.as_deref(),
+                        opts.llm_timeout,
                     );
 
                     let succeeded = results.iter().filter(|r| r.success).count();
@@ -303,7 +308,7 @@ pub async fn run(opts: FixOpts) -> Result<()> {
                     let mut llm_errors = 0;
 
                     for request in &pending {
-                        match llm_client::request_llm_fix(endpoint, request, fix_context).await {
+                        match llm_client::request_llm_fix(endpoint, request, fix_context, opts.llm_timeout).await {
                             Ok(fixes) => {
                                 for fix in fixes {
                                     if !fix.edits.is_empty() {
