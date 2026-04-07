@@ -47,6 +47,10 @@ struct ScanContext<'a, 'b> {
     /// as a JSX parent, its children inherit the parent from above rather than
     /// seeing the transparent component as their parent.
     transparent_components: &'b HashSet<String>,
+    /// Local function names currently being walked. Prevents infinite
+    /// recursion when user code has recursive or mutually-recursive
+    /// render helpers (e.g., renderA() calls renderB() calls renderA()).
+    walking_fns: HashSet<String>,
 }
 
 /// Build a map of all function declarations in the AST, including those
@@ -233,6 +237,7 @@ pub fn scan_jsx_file<'a>(
         local_fns: &local_fns,
         not_child,
         transparent_components,
+        walking_fns: HashSet::new(),
     };
     for stmt in stmts {
         walk_statement_for_jsx(stmt, &mut ctx, None);
@@ -262,6 +267,7 @@ pub fn scan_jsx(
         local_fns: &empty_fns,
         not_child: None,
         transparent_components: &empty_transparent,
+        walking_fns: HashSet::new(),
     };
     walk_statement_for_jsx(stmt, &mut ctx, None);
     incidents
@@ -497,17 +503,22 @@ fn walk_jsx_expression(
             // current parent context so JSX returned by that function inherits
             // the parent element (e.g., <Dropdown>).
             if let Expression::Identifier(ident) = &call.callee {
-                if let Some(fn_expr) = ctx.local_fns.get(ident.name.as_str()) {
-                    match fn_expr {
-                        Expression::ArrowFunctionExpression(arrow) => {
-                            walk_function_body(&arrow.body, ctx, parent_name);
-                        }
-                        Expression::FunctionExpression(func) => {
-                            if let Some(body) = &func.body {
-                                walk_function_body(body, ctx, parent_name);
+                let fn_name = ident.name.as_str();
+                if let Some(fn_expr) = ctx.local_fns.get(fn_name) {
+                    if !ctx.walking_fns.contains(fn_name) {
+                        ctx.walking_fns.insert(fn_name.to_string());
+                        match fn_expr {
+                            Expression::ArrowFunctionExpression(arrow) => {
+                                walk_function_body(&arrow.body, ctx, parent_name);
                             }
+                            Expression::FunctionExpression(func) => {
+                                if let Some(body) = &func.body {
+                                    walk_function_body(body, ctx, parent_name);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                        ctx.walking_fns.remove(fn_name);
                     }
                 }
             }
