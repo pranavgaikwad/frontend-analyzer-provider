@@ -344,17 +344,36 @@ impl ProviderService for FrontendProvider {
                 }
             }
 
-            let mut lockfile_deps = Vec::new();
+            // Map parent package name → package.json URI for routing
+            // lockfile deps to the correct FileDep entry.
+            let mut parent_to_file_uri: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for fd in &file_deps {
+                if let Some(ref list) = fd.list {
+                    for dep in &list.deps {
+                        parent_to_file_uri
+                            .entry(dep.name.clone())
+                            .or_insert_with(|| fd.file_uri.clone());
+                    }
+                }
+            }
+
+            let root_pkg_uri = format!("file://{}", root.join("package.json").display());
+
+            // Route each lockfile dep to the package.json that declares
+            // its parent, so kantra incidents point at an actionable file
+            // instead of the lockfile.
+            let mut routed: std::collections::HashMap<String, Vec<Dependency>> =
+                std::collections::HashMap::new();
+            let mut lockfile_count = 0usize;
+
             for entry in &lockfile_entries {
                 if direct_set.contains(&(entry.name.clone(), entry.version.clone())) {
                     continue;
                 }
 
-                // Build extras with resolvedFor provenance
                 let extras = {
                     let mut fields = std::collections::BTreeMap::new();
-
-                    // Which package(s) depend on this entry
                     if let Some(parents) = reverse_deps.get(&entry.name) {
                         let parent_list = parents.join(", ");
                         fields.insert(
@@ -364,7 +383,6 @@ impl ProviderService for FrontendProvider {
                             },
                         );
                     }
-
                     if fields.is_empty() {
                         None
                     } else {
@@ -372,37 +390,72 @@ impl ProviderService for FrontendProvider {
                     }
                 };
 
-                lockfile_deps.push(Dependency {
-                    name: entry.name.clone(),
-                    version: entry.version.clone(),
-                    classifier: String::new(),
-                    r#type: "lockfile".into(),
-                    resolved_identifier: String::new(),
-                    file_uri_prefix: String::new(),
-                    indirect: true,
-                    extras,
-                    labels: vec![],
-                });
+                // Find which package.json to attach this dep to by looking
+                // up which parent declared it as a direct dependency.
+                let target_uri = reverse_deps
+                    .get(&entry.name)
+                    .and_then(|parents| {
+                        for parent_ref in parents {
+                            let parent_name = parent_ref.split('@').next().unwrap_or("");
+                            // Handle scoped packages: "@scope/name@version"
+                            let parent_name = if parent_ref.starts_with('@') {
+                                parent_ref
+                                    .find('@')
+                                    .and_then(|first_at| {
+                                        parent_ref[first_at + 1..]
+                                            .find('@')
+                                            .map(|second| &parent_ref[..first_at + 1 + second])
+                                    })
+                                    .unwrap_or(parent_name)
+                            } else {
+                                parent_name
+                            };
+                            if let Some(uri) = parent_to_file_uri.get(parent_name) {
+                                return Some(uri.clone());
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| root_pkg_uri.clone());
+
+                routed
+                    .entry(target_uri)
+                    .or_default()
+                    .push(Dependency {
+                        name: entry.name.clone(),
+                        version: entry.version.clone(),
+                        classifier: String::new(),
+                        r#type: "lockfile".into(),
+                        resolved_identifier: String::new(),
+                        file_uri_prefix: String::new(),
+                        indirect: true,
+                        extras,
+                        labels: vec![],
+                    });
+                lockfile_count += 1;
             }
 
-            if !lockfile_deps.is_empty() {
-                let lockfile_uri = lockfile_paths
-                    .first()
-                    .map(|p| format!("file://{}", p.display()))
-                    .unwrap_or_else(|| format!("file://{}/lockfile", root.display()));
-
+            if lockfile_count > 0 {
                 tracing::info!(
-                    count = lockfile_deps.len(),
+                    count = lockfile_count,
                     lockfiles = lockfile_paths.len(),
                     "Adding indirect dependencies from lockfile(s)"
                 );
 
-                file_deps.push(FileDep {
-                    file_uri: lockfile_uri,
-                    list: Some(DependencyList {
-                        deps: lockfile_deps,
-                    }),
-                });
+                // Merge routed lockfile deps into existing FileDep entries
+                // or create new ones.
+                for (uri, deps) in routed {
+                    if let Some(fd) = file_deps.iter_mut().find(|fd| fd.file_uri == uri) {
+                        if let Some(ref mut list) = fd.list {
+                            list.deps.extend(deps);
+                        }
+                    } else {
+                        file_deps.push(FileDep {
+                            file_uri: uri,
+                            list: Some(DependencyList { deps }),
+                        });
+                    }
+                }
             }
 
             // ── Peer dependency constraints ──────────────────────────────
